@@ -90,10 +90,12 @@ st.subheader("2. コマの設定")
 col_date1, col_date2 = st.columns(2)
 with col_date1:
     start_date = st.date_input("開始日", value=datetime.date.today(), key="start_date")
-    req_weekday = st.number_input("平日の必要人数", min_value=1, value=2)
+    # 🌟 平日のデフォルトを 1 に変更
+    req_weekday = st.number_input("平日の必要人数（基本生成用）", min_value=1, value=1)
 with col_date2:
     end_date = st.date_input("終了日", value=datetime.date.today() + datetime.timedelta(days=30), key="end_date")
-    req_sat = st.number_input("土曜の必要人数", min_value=1, value=3)
+    # 🌟 土曜のデフォルトを 2 に変更
+    req_sat = st.number_input("土曜の必要人数（基本生成用）", min_value=1, value=2)
 
 if not loaded_slots.empty:
     loaded_slots['date'] = pd.to_datetime(loaded_slots['date']).dt.date
@@ -116,6 +118,7 @@ if dates_changed or 'slot_definition' not in st.session_state:
         if 'slot_definition' in st.session_state:
             del st.session_state['slot_definition']
 
+# 1. 基本コマの自動生成（上書き）
 if st.button("期間内の基本コマを自動生成（※現在の表は上書きされます）"):
     date_range = pd.date_range(start=start_date, end=end_date)
     default_slots = []
@@ -139,15 +142,61 @@ if st.button("期間内の基本コマを自動生成（※現在の表は上書
             })
     st.session_state.slot_definition = pd.DataFrame(default_slots)
 
-if 'slot_definition' in st.session_state:
+# 🌟 2. 曜日を指定してコマを一括追加する機能（新規追加）
+with st.expander("➕ 曜日を指定してコマを一括追加する（現在の表に追加されます）"):
+    dow_map = {"月": "Mon", "火": "Tue", "水": "Wed", "木": "Thu", "金": "Fri", "土": "Sat", "日": "Sun"}
+    selected_dows_jp = st.multiselect("追加する曜日を選択（複数選択可）", list(dow_map.keys()), default=["火"])
+    
+    c_add1, c_add2 = st.columns(2)
+    with c_add1:
+        add_num_slots = st.number_input("1日あたりのコマ数（第1〜第Nコマ）", min_value=1, max_value=10, value=2)
+    with c_add2:
+        add_req_people = st.number_input("必要人数", min_value=1, value=1, key="add_req_input")
+        
+    if st.button("指定した曜日のコマを表に追加"):
+        if not selected_dows_jp:
+            st.warning("⚠️ 曜日を1つ以上選択してください。")
+        else:
+            target_dows = [dow_map[k] for k in selected_dows_jp]
+            date_range = pd.date_range(start=start_date, end=end_date)
+            new_slots = []
+            for d in date_range:
+                day_name = d.strftime("%a")
+                if day_name in target_dows:
+                    for i in range(add_num_slots):
+                        new_slots.append({
+                            "日付": d.strftime("%Y-%m-%d"),
+                            "曜日": day_name,
+                            "コマ名": f"第{i+1}コマ",
+                            "必要人数": add_req_people
+                        })
+            
+            if new_slots:
+                new_df = pd.DataFrame(new_slots)
+                if 'slot_definition' in st.session_state and not st.session_state.slot_definition.empty:
+                    # 既存の表を文字列型に揃えて結合し、同じ日付・コマ名の重複を除外
+                    existing_df = st.session_state.slot_definition.copy()
+                    existing_df['日付'] = existing_df['日付'].astype(str)
+                    combined_df = pd.concat([existing_df, new_df], ignore_index=True)
+                    combined_df = combined_df.drop_duplicates(subset=["日付", "コマ名"], keep="first")
+                    st.session_state.slot_definition = combined_df
+                else:
+                    st.session_state.slot_definition = new_df
+                
+                st.success("✅ 指定した曜日のコマを表に追加しました！（※確定するには下の「データベースに保存する」を押してください）")
+                st.rerun()
+            else:
+                st.info("指定された期間内に該当する曜日がありませんでした。")
+
+if 'slot_definition' in st.session_state and not st.session_state.slot_definition.empty:
+    st.session_state.slot_definition['日付'] = st.session_state.slot_definition['日付'].astype(str)
     st.session_state.slot_definition = st.session_state.slot_definition.sort_values(by=["日付", "コマ名"]).reset_index(drop=True)
     edited_slots = st.data_editor(st.session_state.slot_definition, num_rows="dynamic", key="slot_editor")
     unique_slots = [f"{r['日付']}({r['曜日']})_{r['コマ名']}" for _, r in edited_slots.iterrows()]
     edited_slots['slot_id'] = unique_slots
 else:
-    st.info("上のボタンを押してコマを生成するか、手動で設定を開始してください。")
+    st.info("上のボタンを押してコマを生成するか、曜日を指定してコマを追加してください。")
     st.stop()
-
 # --- 3. 出勤可能チェック ---
 st.subheader("3. 出勤可能チェック")
 
