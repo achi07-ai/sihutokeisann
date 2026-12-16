@@ -6,8 +6,8 @@ import pulp
 from supabase import create_client, Client
 
 # --- Supabase初期化 ---
-url: str = st.secrets["URL"]
-key: str = st.secrets["KEY"]
+url: str = st.secrets["SUPABASE_URL"]
+key: str = st.secrets["SUPABASE_KEY"]
 supabase: Client = create_client(url, key)
 
 st.set_page_config(page_title="塾シフト管理", layout="wide")
@@ -27,9 +27,10 @@ def load_data():
 def save_to_supabase(teachers, slots_df, check_df, start_date, end_date):
     try:
         with st.spinner("データベースに保存しています..."):
-            # 1. 講師リストの更新
-            for t in teachers:
-                supabase.table("instructors").upsert({"name": t}, on_conflict="name").execute()
+            # 1. 講師リストの保存・削除
+            if teachers:
+                ins_records = [{"name": t} for t in teachers]
+                supabase.table("instructors").upsert(ins_records, on_conflict="name").execute()
                 
             res_ins = supabase.table("instructors").select("name").execute()
             db_teachers = [row['name'] for row in res_ins.data]
@@ -39,40 +40,58 @@ def save_to_supabase(teachers, slots_df, check_df, start_date, end_date):
                 supabase.table("availability").delete().eq("instructor_name", t).execute()
                 supabase.table("instructors").delete().eq("name", t).execute()
 
-            # 2. スロット定義の保存（空行や不正なデータを除外して確実に保存）
+            # 2. スロット定義の一括保存
             valid_slots_df = slots_df.dropna(subset=['日付', '曜日', 'コマ名']).copy()
             valid_slot_ids = []
+            slot_records = []
             
             for _, row in valid_slots_df.iterrows():
                 date_str = str(row['日付']).strip()
                 day_str = str(row['曜日']).strip()
                 koma_str = str(row['コマ名']).strip()
+                if not date_str or not day_str or not koma_str:
+                    continue
+                    
                 s_id = f"{date_str}({day_str})_{koma_str}"
                 valid_slot_ids.append(s_id)
-                
                 req_p = int(row['必要人数']) if pd.notna(row['必要人数']) else 1
                 
-                supabase.table("slots").upsert({
+                slot_records.append({
                     "slot_id": s_id,
                     "date": date_str, 
                     "day": day_str,
                     "slot_name": koma_str,
                     "req_people": req_p
-                }, on_conflict="slot_id").execute()
+                })
             
-            # 3. 出勤可能状況の保存
+            if slot_records:
+                supabase.table("slots").upsert(slot_records, on_conflict="slot_id").execute()
+            
+            # 3. 出勤可能状況の一括保存
+            avail_records = []
+            true_count = 0
+            
             for s_id in valid_slot_ids:
                 for t in teachers:
                     is_avail = False
                     if s_id in check_df.index and t in check_df.columns:
-                        val = check_df.at[s_id, t]
+                        val = check_df.loc[s_id, t]
+                        # Seriesが返る場合（重複行対策）のケア
+                        if isinstance(val, pd.Series):
+                            val = val.iloc[0]
                         is_avail = bool(val) if pd.notna(val) else False
+                    
+                    if is_avail:
+                        true_count += 1
                         
-                    supabase.table("availability").upsert({
+                    avail_records.append({
                         "instructor_name": t,
                         "slot_id": s_id,
                         "is_available": is_avail
-                    }, on_conflict="instructor_name,slot_id").execute()
+                    })
+                    
+            if avail_records:
+                supabase.table("availability").upsert(avail_records, on_conflict="instructor_name,slot_id").execute()
 
             # 4. 画面上で削除されたコマをDBからも削除する
             res = supabase.table("slots").select("slot_id").gte("date", str(start_date)).lte("date", str(end_date)).execute()
@@ -83,12 +102,12 @@ def save_to_supabase(teachers, slots_df, check_df, start_date, end_date):
                 supabase.table("availability").delete().eq("slot_id", s_id).execute()
                 supabase.table("slots").delete().eq("slot_id", s_id).execute()
             
-            # セッションキャッシュをクリア
+            # セッションキャッシュをクリアして最新DBを再読み込みさせる
             for key in ["slot_definition", "availability_df", "prev_slots", "prev_teachers"]:
                 if key in st.session_state:
                     del st.session_state[key]
             
-            st.session_state["save_success"] = True
+            st.session_state["save_msg"] = f"✅ 保存完了！（講師: {len(teachers)}名 / コマ: {len(slot_records)}件 / 出勤可能チェック: {true_count}件）"
             st.rerun()
 
     except Exception as e:
@@ -160,6 +179,9 @@ if st.button("期間内の基本コマを自動生成（※現在の表は上書
                 "必要人数": current_req
             })
     st.session_state.slot_definition = pd.DataFrame(default_slots)
+    # 表を作り直したら出勤チェック表もリセットする
+    if 'availability_df' in st.session_state:
+        del st.session_state['availability_df']
 
 # 2. 曜日を指定してコマを一括追加する機能
 with st.expander("➕ 曜日を指定してコマを一括追加する（現在の表に追加されます）"):
@@ -209,9 +231,12 @@ with st.expander("➕ 曜日を指定してコマを一括追加する（現在�
 if 'slot_definition' in st.session_state and not st.session_state.slot_definition.empty:
     st.session_state.slot_definition['日付'] = st.session_state.slot_definition['日付'].astype(str)
     st.session_state.slot_definition = st.session_state.slot_definition.sort_values(by=["日付", "コマ名"]).reset_index(drop=True)
+    
     edited_slots = st.data_editor(st.session_state.slot_definition, num_rows="dynamic", key="slot_editor")
-    unique_slots = [f"{r['日付']}({r['曜日']})_{r['コマ名']}" for _, r in edited_slots.iterrows()]
-    edited_slots['slot_id'] = unique_slots
+    
+    # 空行を除いてslot_idを生成
+    valid_edited = edited_slots.dropna(subset=['日付', '曜日', 'コマ名'])
+    unique_slots = [f"{str(r['日付']).strip()}({str(r['曜日']).strip()})_{str(r['コマ名']).strip()}" for _, r in valid_edited.iterrows()]
 else:
     st.info("上のボタンを押してコマを生成するか、曜日を指定してコマを追加してください。")
     st.stop()
@@ -223,19 +248,20 @@ if 'availability_df' not in st.session_state or st.session_state.get('prev_slots
     df = pd.DataFrame(False, index=unique_slots, columns=teachers)
     for item in loaded_avail:
         if item['slot_id'] in df.index and item['instructor_name'] in df.columns:
-            df.at[item['slot_id'], item['instructor_name']] = item['is_available']
+            df.at[item['slot_id'], item['instructor_name']] = bool(item['is_available'])
     st.session_state.availability_df = df
     st.session_state.prev_slots = unique_slots
     st.session_state.prev_teachers = teachers
 
-check_df = st.data_editor(st.session_state.availability_df, use_container_width=True)
+# keyを指定して編集状態を確実に保持
+check_df = st.data_editor(st.session_state.availability_df, use_container_width=True, key="avail_editor")
 
-if st.button("現在の入力内容をデータベースに保存する"):
+if st.button("現在の入力内容をデータベースに保存する", type="primary"):
     save_to_supabase(teachers, edited_slots, check_df, start_date, end_date)
 
-if st.session_state.get("save_success"):
-    st.success("✅ データをSupabaseに保存しました！")
-    del st.session_state["save_success"]
+if st.session_state.get("save_msg"):
+    st.success(st.session_state["save_msg"])
+    del st.session_state["save_msg"]
 
 # --- 4. シフト自動割り振り ---
 st.subheader("4. シフト自動割り振り")
@@ -250,7 +276,6 @@ if st.button("シフトを自動生成する"):
         max_s = pulp.LpVariable("max_s", lowBound=0)
         min_s = pulp.LpVariable("min_s", lowBound=0)
         
-        # 1. 同じ日のコマをグループ化（連続勤務の評価用）
         slots_by_date = {}
         for s in unique_slots:
             date_part = s.split("_")[0]
@@ -270,7 +295,6 @@ if st.button("シフトを自動生成する"):
                     prob += w >= x[t][s2] - x[t][s1]
                     switch_vars.append(w)
 
-        # 2. 曜日ごとのコマをグループ化（曜日の偏り防止用）
         slots_by_dow = {}
         for s in unique_slots:
             dow = s.split("(")[1].split(")")[0]
@@ -288,7 +312,6 @@ if st.button("シフトを自動生成する"):
         fairness_violation = pulp.LpVariable("fairness_violation", lowBound=0)
         prob += fairness_violation >= (max_s - min_s) - 2
         
-        # 目的関数の設定
         prob += 100000 * pulp.lpSum([shortage[s] for s in unique_slots]) + \
                 10000 * fairness_violation + \
                 100 * pulp.lpSum(switch_vars) + \
@@ -296,7 +319,7 @@ if st.button("シフトを自動生成する"):
                 1 * (max_s - min_s)
         
         for idx, s_id in enumerate(unique_slots):
-            req_people = int(edited_slots.iloc[idx]['必要人数'])
+            req_people = int(valid_edited.iloc[idx]['必要人数'])
             prob += pulp.lpSum([x[t][s_id] for t in teachers]) + shortage[s_id] == req_people
             
             for t in teachers:
@@ -366,39 +389,4 @@ if st.button("シフトを自動生成する"):
                 .shift-table td { padding: 10px; border: 1px solid #ddd; vertical-align: top; }
                 
                 .teacher-table { width: 100%; border-collapse: collapse; text-align: left; margin-bottom: 30px;}
-                .teacher-table th { background-color: #f0f2f6; padding: 10px; border: 1px solid #ddd; white-space: nowrap; text-align: center; }
-                .teacher-table td { padding: 10px; border: 1px solid #ddd; vertical-align: top; }
-                </style>
-            """, unsafe_allow_html=True)
-
-            st.subheader("📅 カレンダー風シフト表")
-            html_table = pivot_df.to_html(escape=False, classes="shift-table")
-            st.markdown(html_table, unsafe_allow_html=True)
-            
-            c1, c2 = st.columns([1, 1])
-            with c1:
-                st.subheader("📊 講師ごとの出勤数")
-                final_counts = {t: int(sum(pulp.value(x[t][s]) for s in unique_slots)) for t in teachers}
-                chart_df = pd.DataFrame({"講師": list(final_counts.keys()), "出勤コマ数": list(final_counts.values())})
-                
-                chart = alt.Chart(chart_df).mark_bar().encode(
-                    x=alt.X('講師:N', title='', axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y('出勤コマ数:Q', title='出勤コマ数', axis=alt.Axis(tickMinStep=1)),
-                    color=alt.Color('講師:N', scale=alt.Scale(domain=list(teacher_colors.keys()), range=list(teacher_colors.values())), legend=None)
-                ).properties(height=300)
-                
-                st.altair_chart(chart, use_container_width=True)
-                
-                for t, v in final_counts.items():
-                    st.markdown(f'<span style="color:{teacher_colors[t]}; font-weight:bold;">{t}</span>: {v}コマ', unsafe_allow_html=True)
-                    
-            with c2:
-                st.subheader("👤 講師ごとの担当コマ一覧")
-                html_teacher_table = t_shifts_df.to_html(escape=False, classes="teacher-table", index=False)
-                st.markdown(html_teacher_table, unsafe_allow_html=True)
-                
-        else:
-            st.error("計算中に予期せぬエラーが発生しました。")
-            
-    except Exception as e:
-        st.error(f"シフト生成中にエラーが発生しました: {e}")
+                .teacher
