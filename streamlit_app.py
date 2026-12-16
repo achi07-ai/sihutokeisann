@@ -6,8 +6,8 @@ import pulp
 from supabase import create_client, Client
 
 # --- Supabase初期化 ---
-url: str = st.secrets["URL"]
-key: str = st.secrets["KEY"]
+url: str = st.secrets["SUPABASE_URL"]
+key: str = st.secrets["SUPABASE_KEY"]
 supabase: Client = create_client(url, key)
 
 st.set_page_config(page_title="塾シフト管理", layout="wide")
@@ -101,54 +101,16 @@ def save_to_supabase(teachers, slots_df, check_df, start_date, end_date):
                 supabase.table("availability").delete().eq("slot_id", s_id).execute()
                 supabase.table("slots").delete().eq("slot_id", s_id).execute()
             
+            # セッションキャッシュをクリアして最新DBを再読み込みさせる
             for key in ["slot_definition", "availability_df", "prev_slots", "prev_teachers"]:
                 if key in st.session_state:
                     del st.session_state[key]
             
-            st.session_state["save_msg"] = f"✅ 設定を保存しました！（講師: {len(teachers)}名 / コマ: {len(slot_records)}件 / 出勤可能チェック: {true_count}件）"
+            st.session_state["save_msg"] = f"✅ 保存完了！（講師: {len(teachers)}名 / コマ: {len(slot_records)}件 / 出勤可能チェック: {true_count}件）"
             st.rerun()
 
     except Exception as e:
         st.error(f"❌ 保存中にエラーが発生しました: {e}")
-
-# 🌟【新機能】チェックボックス変更時の自動保存コールバック関数
-def auto_save_availability():
-    if "avail_editor" not in st.session_state or "availability_df" not in st.session_state:
-        return
-        
-    edits = st.session_state["avail_editor"].get("edited_rows", {})
-    if not edits:
-        return
-        
-    df = st.session_state.availability_df
-    records_to_upsert = []
-    
-    # 変更された行（row_idx）と列（teacher_name）だけを抽出
-    for row_idx_str, changed_cols in edits.items():
-        row_idx = int(row_idx_str)
-        if row_idx < len(df):
-            s_id = df.index[row_idx]
-            for t_name, new_val in changed_cols.items():
-                if t_name in df.columns:
-                    # セッション内の表データも最新値に更新しておく
-                    df.at[s_id, t_name] = bool(new_val)
-                    records_to_upsert.append({
-                        "instructor_name": t_name,
-                        "slot_id": s_id,
-                        "is_available": bool(new_val)
-                    })
-                    
-    if records_to_upsert:
-        try:
-            # 念のため該当の講師・コマがDBに存在しない場合のエラーを防ぐため講師名もupsert
-            t_names = list({r["instructor_name"] for r in records_to_upsert})
-            supabase.table("instructors").upsert([{"name": t} for t in t_names], on_conflict="name").execute()
-            
-            # 変更されたマスだけをSupabaseへ自動保存
-            supabase.table("availability").upsert(records_to_upsert, on_conflict="instructor_name,slot_id").execute()
-            st.toast("✅ チェック内容を自動保存しました", icon="💾")
-        except Exception as e:
-            st.error(f"❌ 自動保存に失敗しました（先に「設定を保存」を押してコマをDBに登録してください）: {e}")
 
 # --- メイン UI ---
 st.title("📅 塾シフト管理")
@@ -186,9 +148,11 @@ if st.session_state.get('view_start') != start_date or st.session_state.get('vie
 
 if dates_changed or 'slot_definition' not in st.session_state:
     if not filtered_slots.empty:
-        st.session_state.slot_definition = filtered_slots.rename(columns={
+        df_init = filtered_slots.rename(columns={
             "date": "日付", "day": "曜日", "slot_name": "コマ名", "req_people": "必要人数"
         }).drop(columns=["id", "slot_id"], errors="ignore")
+        df_init['日付'] = df_init['日付'].astype(str)
+        st.session_state.slot_definition = df_init.sort_values(by=["日付", "コマ名"]).reset_index(drop=True)
     else:
         if 'slot_definition' in st.session_state:
             del st.session_state['slot_definition']
@@ -215,9 +179,13 @@ if st.button("期間内の基本コマを自動生成（※現在の表は上書
                 "コマ名": f"第{i+1}コマ",
                 "必要人数": current_req
             })
-    st.session_state.slot_definition = pd.DataFrame(default_slots)
+    df_gen = pd.DataFrame(default_slots)
+    if not df_gen.empty:
+        df_gen = df_gen.sort_values(by=["日付", "コマ名"]).reset_index(drop=True)
+    st.session_state.slot_definition = df_gen
     if 'availability_df' in st.session_state:
         del st.session_state['availability_df']
+    st.rerun()
 
 # 2. 曜日を指定してコマを一括追加する機能
 with st.expander("➕ 曜日を指定してコマを一括追加する（現在の表に追加されます）"):
@@ -255,19 +223,19 @@ with st.expander("➕ 曜日を指定してコマを一括追加する（現在�
                     existing_df['日付'] = existing_df['日付'].astype(str)
                     combined_df = pd.concat([existing_df, new_df], ignore_index=True)
                     combined_df = combined_df.drop_duplicates(subset=["日付", "コマ名"], keep="first")
-                    st.session_state.slot_definition = combined_df
+                    st.session_state.slot_definition = combined_df.sort_values(by=["日付", "コマ名"]).reset_index(drop=True)
                 else:
-                    st.session_state.slot_definition = new_df
+                    st.session_state.slot_definition = new_df.sort_values(by=["日付", "コマ名"]).reset_index(drop=True)
                 
+                if 'availability_df' in st.session_state:
+                    del st.session_state['availability_df']
                 st.success("✅ 指定した曜日のコマを表に追加しました！")
                 st.rerun()
             else:
                 st.info("指定された期間内に該当する曜日がありませんでした。")
 
 if 'slot_definition' in st.session_state and not st.session_state.slot_definition.empty:
-    st.session_state.slot_definition['日付'] = st.session_state.slot_definition['日付'].astype(str)
-    st.session_state.slot_definition = st.session_state.slot_definition.sort_values(by=["日付", "コマ名"]).reset_index(drop=True)
-    
+    # 描画ごとに sort_values を走らせず、状態を固定したまま表示する
     edited_slots = st.data_editor(st.session_state.slot_definition, num_rows="dynamic", key="slot_editor")
     
     valid_edited = edited_slots.dropna(subset=['日付', '曜日', 'コマ名'])
@@ -278,7 +246,7 @@ else:
 
 # --- 3. 出勤可能チェック ---
 st.subheader("3. 出勤可能チェック")
-st.caption("※チェックを入れると自動でデータベースに保存されます（新しくコマを追加・変更した場合は下の「設定を保存」を一度押してください）。")
+st.caption("※すべてのチェックを入れ終えたら、下の「現在の入力内容をデータベースに保存する」ボタンを押してください。")
 
 if 'availability_df' not in st.session_state or st.session_state.get('prev_slots') != unique_slots or st.session_state.get('prev_teachers') != teachers:
     df = pd.DataFrame(False, index=unique_slots, columns=teachers)
@@ -289,15 +257,14 @@ if 'availability_df' not in st.session_state or st.session_state.get('prev_slots
     st.session_state.prev_slots = unique_slots
     st.session_state.prev_teachers = teachers
 
-# 🌟 on_change を設定してチェック時に自動保存を発火
+# on_change を外し、チェック操作中に表がリセット・並び替えされないように固定
 check_df = st.data_editor(
     st.session_state.availability_df,
     use_container_width=True,
-    key="avail_editor",
-    on_change=auto_save_availability
+    key="avail_editor"
 )
 
-if st.button("講師・コマの設定と全チェック内容をデータベースに保存する", type="primary"):
+if st.button("現在の入力内容をデータベースに保存する", type="primary"):
     save_to_supabase(teachers, edited_slots, check_df, start_date, end_date)
 
 if st.session_state.get("save_msg"):
@@ -360,6 +327,7 @@ if st.button("シフトを自動生成する"):
             + 10 * pulp.lpSum(max_dow_vars)
             + 1 * (max_s - min_s)
         )
+        
         for idx, s_id in enumerate(unique_slots):
             req_people = int(valid_edited.iloc[idx]['必要人数'])
             prob += pulp.lpSum([x[t][s_id] for t in teachers]) + shortage[s_id] == req_people
