@@ -76,7 +76,6 @@ def save_to_supabase(teachers, slots_df, check_df, start_date, end_date):
                     is_avail = False
                     if s_id in check_df.index and t in check_df.columns:
                         val = check_df.loc[s_id, t]
-                        # Seriesが返る場合（重複行対策）のケア
                         if isinstance(val, pd.Series):
                             val = val.iloc[0]
                         is_avail = bool(val) if pd.notna(val) else False
@@ -102,16 +101,54 @@ def save_to_supabase(teachers, slots_df, check_df, start_date, end_date):
                 supabase.table("availability").delete().eq("slot_id", s_id).execute()
                 supabase.table("slots").delete().eq("slot_id", s_id).execute()
             
-            # セッションキャッシュをクリアして最新DBを再読み込みさせる
             for key in ["slot_definition", "availability_df", "prev_slots", "prev_teachers"]:
                 if key in st.session_state:
                     del st.session_state[key]
             
-            st.session_state["save_msg"] = f"✅ 保存完了！（講師: {len(teachers)}名 / コマ: {len(slot_records)}件 / 出勤可能チェック: {true_count}件）"
+            st.session_state["save_msg"] = f"✅ 設定を保存しました！（講師: {len(teachers)}名 / コマ: {len(slot_records)}件 / 出勤可能チェック: {true_count}件）"
             st.rerun()
 
     except Exception as e:
         st.error(f"❌ 保存中にエラーが発生しました: {e}")
+
+# 🌟【新機能】チェックボックス変更時の自動保存コールバック関数
+def auto_save_availability():
+    if "avail_editor" not in st.session_state or "availability_df" not in st.session_state:
+        return
+        
+    edits = st.session_state["avail_editor"].get("edited_rows", {})
+    if not edits:
+        return
+        
+    df = st.session_state.availability_df
+    records_to_upsert = []
+    
+    # 変更された行（row_idx）と列（teacher_name）だけを抽出
+    for row_idx_str, changed_cols in edits.items():
+        row_idx = int(row_idx_str)
+        if row_idx < len(df):
+            s_id = df.index[row_idx]
+            for t_name, new_val in changed_cols.items():
+                if t_name in df.columns:
+                    # セッション内の表データも最新値に更新しておく
+                    df.at[s_id, t_name] = bool(new_val)
+                    records_to_upsert.append({
+                        "instructor_name": t_name,
+                        "slot_id": s_id,
+                        "is_available": bool(new_val)
+                    })
+                    
+    if records_to_upsert:
+        try:
+            # 念のため該当の講師・コマがDBに存在しない場合のエラーを防ぐため講師名もupsert
+            t_names = list({r["instructor_name"] for r in records_to_upsert})
+            supabase.table("instructors").upsert([{"name": t} for t in t_names], on_conflict="name").execute()
+            
+            # 変更されたマスだけをSupabaseへ自動保存
+            supabase.table("availability").upsert(records_to_upsert, on_conflict="instructor_name,slot_id").execute()
+            st.toast("✅ チェック内容を自動保存しました", icon="💾")
+        except Exception as e:
+            st.error(f"❌ 自動保存に失敗しました（先に「設定を保存」を押してコマをDBに登録してください）: {e}")
 
 # --- メイン UI ---
 st.title("📅 塾シフト管理")
@@ -179,7 +216,6 @@ if st.button("期間内の基本コマを自動生成（※現在の表は上書
                 "必要人数": current_req
             })
     st.session_state.slot_definition = pd.DataFrame(default_slots)
-    # 表を作り直したら出勤チェック表もリセットする
     if 'availability_df' in st.session_state:
         del st.session_state['availability_df']
 
@@ -234,7 +270,6 @@ if 'slot_definition' in st.session_state and not st.session_state.slot_definitio
     
     edited_slots = st.data_editor(st.session_state.slot_definition, num_rows="dynamic", key="slot_editor")
     
-    # 空行を除いてslot_idを生成
     valid_edited = edited_slots.dropna(subset=['日付', '曜日', 'コマ名'])
     unique_slots = [f"{str(r['日付']).strip()}({str(r['曜日']).strip()})_{str(r['コマ名']).strip()}" for _, r in valid_edited.iterrows()]
 else:
@@ -243,6 +278,7 @@ else:
 
 # --- 3. 出勤可能チェック ---
 st.subheader("3. 出勤可能チェック")
+st.caption("※チェックを入れると自動でデータベースに保存されます（新しくコマを追加・変更した場合は下の「設定を保存」を一度押してください）。")
 
 if 'availability_df' not in st.session_state or st.session_state.get('prev_slots') != unique_slots or st.session_state.get('prev_teachers') != teachers:
     df = pd.DataFrame(False, index=unique_slots, columns=teachers)
@@ -253,10 +289,15 @@ if 'availability_df' not in st.session_state or st.session_state.get('prev_slots
     st.session_state.prev_slots = unique_slots
     st.session_state.prev_teachers = teachers
 
-# keyを指定して編集状態を確実に保持
-check_df = st.data_editor(st.session_state.availability_df, use_container_width=True, key="avail_editor")
+# 🌟 on_change を設定してチェック時に自動保存を発火
+check_df = st.data_editor(
+    st.session_state.availability_df,
+    use_container_width=True,
+    key="avail_editor",
+    on_change=auto_save_availability
+)
 
-if st.button("現在の入力内容をデータベースに保存する", type="primary"):
+if st.button("講師・コマの設定と全チェック内容をデータベースに保存する", type="primary"):
     save_to_supabase(teachers, edited_slots, check_df, start_date, end_date)
 
 if st.session_state.get("save_msg"):
@@ -312,81 +353,4 @@ if st.button("シフトを自動生成する"):
         fairness_violation = pulp.LpVariable("fairness_violation", lowBound=0)
         prob += fairness_violation >= (max_s - min_s) - 2
         
-        prob += 100000 * pulp.lpSum([shortage[s] for s in unique_slots]) + \
-                10000 * fairness_violation + \
-                100 * pulp.lpSum(switch_vars) + \
-                10 * pulp.lpSum(max_dow_vars) + \
-                1 * (max_s - min_s)
-        
-        for idx, s_id in enumerate(unique_slots):
-            req_people = int(valid_edited.iloc[idx]['必要人数'])
-            prob += pulp.lpSum([x[t][s_id] for t in teachers]) + shortage[s_id] == req_people
-            
-            for t in teachers:
-                if not check_df.loc[s_id, t]:
-                    prob += x[t][s_id] == 0
-                    
-        for t in teachers:
-            prob += total_assign[t] <= max_s
-            prob += total_assign[t] >= min_s
-
-        prob.solve(pulp.PULP_CBC_CMD(msg=0))
-
-        if pulp.LpStatus[prob.status] == 'Optimal':
-            total_short_count = sum(pulp.value(shortage[s]) for s in unique_slots)
-
-            if total_short_count > 0:
-                st.error(f"⚠️ 人が足りず、完璧なシフトが組めませんでした。（全体で {int(total_short_count)} 人分不足）")
-                problem_list = [{"不足しているコマ": s, "足りない人数": int(pulp.value(shortage[s]))} for s in unique_slots if pulp.value(shortage[s]) > 0]
-                st.warning("以下のコマの出勤可能者を増やすか、必要人数を減らして再度実行してください。")
-                st.table(pd.DataFrame(problem_list))
-            else:
-                st.success("✨ 最適化が完了しました。全てのコマが埋まりました！")
-            
-            color_palette = ["#FF4B4B", "#0068C9", "#00C250", "#FF8700", "#6D3FC0", "#D45B90", "#29B09D"]
-            teacher_colors = {t: color_palette[i % len(color_palette)] for i, t in enumerate(teachers)}
-
-            res_list = []
-            for s_id in unique_slots:
-                date_part = s_id.split("_")[0]
-                koma_part = s_id.split("_")[1]
-                
-                assigned = [t for t in teachers if pulp.value(x[t][s_id]) == 1]
-                short_val = int(pulp.value(shortage[s_id]))
-                
-                colored_assigned = [f'<span style="color:{teacher_colors[t]}; font-weight:bold;">{t}</span>' for t in assigned]
-                
-                if short_val > 0:
-                    assigned_str = "<br>".join(colored_assigned) + f'<br><span style="color:red; font-size:0.8em;">🚨あと{short_val}人不足</span>'
-                else:
-                    assigned_str = "<br>".join(colored_assigned) if colored_assigned else '<span style="color:#ccc;">なし</span>'
-                    
-                res_list.append({"日付": date_part, "コマ": koma_part, "担当": assigned_str})
-            
-            res_df = pd.DataFrame(res_list)
-            pivot_df = res_df.pivot(index="コマ", columns="日付", values="担当").fillna("")
-            pivot_df = pivot_df.sort_index() 
-            
-            teacher_shifts = []
-            for t in teachers:
-                assigned_slots = []
-                for s_id in unique_slots:
-                    if pulp.value(x[t][s_id]) == 1:
-                        display_name = s_id.replace("_", " ")
-                        assigned_slots.append(display_name)
-                
-                assigned_slots = sorted(assigned_slots)
-                slots_str = "<br>".join(assigned_slots) if assigned_slots else '<span style="color:#ccc;">担当なし</span>'
-                t_colored = f'<span style="color:{teacher_colors[t]}; font-weight:bold;">{t}</span>'
-                teacher_shifts.append({"講師": t_colored, "担当コマ一覧": slots_str})
-                
-            t_shifts_df = pd.DataFrame(teacher_shifts)
-            
-            st.markdown("""
-                <style>
-                .shift-table { width: 100%; border-collapse: collapse; text-align: center; margin-bottom: 30px;}
-                .shift-table th { background-color: #f0f2f6; padding: 10px; border: 1px solid #ddd; white-space: nowrap; }
-                .shift-table td { padding: 10px; border: 1px solid #ddd; vertical-align: top; }
-                
-                .teacher-table { width: 100%; border-collapse: collapse; text-align: left; margin-bottom: 30px;}
-                .teacher
+        prob += 100000 * pulp.lpSum([shortage[s] for s in unique_slots]) +
