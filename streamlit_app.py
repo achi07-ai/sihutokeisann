@@ -6,8 +6,8 @@ import pulp
 from supabase import create_client, Client
 
 # --- Supabase初期化 ---
-url: str = st.secrets["URL"]
-key: str = st.secrets["KEY"]
+url: str = st.secrets["SUPABASE_URL"]
+key: str = st.secrets["SUPABASE_KEY"]
 supabase: Client = create_client(url, key)
 
 st.set_page_config(page_title="塾シフト管理", layout="wide")
@@ -26,52 +26,73 @@ def load_data():
 
 def save_to_supabase(teachers, slots_df, check_df, start_date, end_date):
     try:
-        for t in teachers:
-            supabase.table("instructors").upsert({"name": t}, on_conflict="name").execute()
-            
-        res_ins = supabase.table("instructors").select("name").execute()
-        db_teachers = [row['name'] for row in res_ins.data]
-        teachers_to_delete = [t for t in db_teachers if t not in teachers]
-        
-        for t in teachers_to_delete:
-            supabase.table("availability").delete().eq("instructor_name", t).execute()
-            supabase.table("instructors").delete().eq("name", t).execute()
-
-        for _, row in slots_df.iterrows():
-            supabase.table("slots").upsert({
-                "slot_id": row['slot_id'],
-                "date": str(row['日付']), 
-                "day": row['曜日'],
-                "slot_name": row['コマ名'],
-                "req_people": int(row['必要人数'])
-            }, on_conflict="slot_id").execute()
-        
-        for slot_id, row in check_df.iterrows():
+        with st.spinner("データベースに保存しています..."):
+            # 1. 講師リストの更新
             for t in teachers:
-                supabase.table("availability").upsert({
-                    "instructor_name": t,
-                    "slot_id": slot_id,
-                    "is_available": bool(row[t])
-                }, on_conflict="instructor_name,slot_id").execute()
+                supabase.table("instructors").upsert({"name": t}, on_conflict="name").execute()
+                
+            res_ins = supabase.table("instructors").select("name").execute()
+            db_teachers = [row['name'] for row in res_ins.data]
+            teachers_to_delete = [t for t in db_teachers if t not in teachers]
+            
+            for t in teachers_to_delete:
+                supabase.table("availability").delete().eq("instructor_name", t).execute()
+                supabase.table("instructors").delete().eq("name", t).execute()
 
-        current_slot_ids = slots_df['slot_id'].tolist()
-        res = supabase.table("slots").select("slot_id").gte("date", str(start_date)).lte("date", str(end_date)).execute()
-        db_slot_ids = [row['slot_id'] for row in res.data]
-        slots_to_delete = [s_id for s_id in db_slot_ids if s_id not in current_slot_ids]
-        
-        for s_id in slots_to_delete:
-            supabase.table("availability").delete().eq("slot_id", s_id).execute()
-            supabase.table("slots").delete().eq("slot_id", s_id).execute()
-        
-        for key in ["slot_definition", "availability_df", "prev_slots", "prev_teachers"]:
-            if key in st.session_state:
-                del st.session_state[key]
-        
-        st.success("✅ データをSupabaseに保存しました！画面を更新します...")
-        st.rerun()
+            # 2. スロット定義の保存（空行や不正なデータを除外して確実に保存）
+            valid_slots_df = slots_df.dropna(subset=['日付', '曜日', 'コマ名']).copy()
+            valid_slot_ids = []
+            
+            for _, row in valid_slots_df.iterrows():
+                date_str = str(row['日付']).strip()
+                day_str = str(row['曜日']).strip()
+                koma_str = str(row['コマ名']).strip()
+                s_id = f"{date_str}({day_str})_{koma_str}"
+                valid_slot_ids.append(s_id)
+                
+                req_p = int(row['必要人数']) if pd.notna(row['必要人数']) else 1
+                
+                supabase.table("slots").upsert({
+                    "slot_id": s_id,
+                    "date": date_str, 
+                    "day": day_str,
+                    "slot_name": koma_str,
+                    "req_people": req_p
+                }, on_conflict="slot_id").execute()
+            
+            # 3. 出勤可能状況の保存
+            for s_id in valid_slot_ids:
+                for t in teachers:
+                    is_avail = False
+                    if s_id in check_df.index and t in check_df.columns:
+                        val = check_df.at[s_id, t]
+                        is_avail = bool(val) if pd.notna(val) else False
+                        
+                    supabase.table("availability").upsert({
+                        "instructor_name": t,
+                        "slot_id": s_id,
+                        "is_available": is_avail
+                    }, on_conflict="instructor_name,slot_id").execute()
+
+            # 4. 画面上で削除されたコマをDBからも削除する
+            res = supabase.table("slots").select("slot_id").gte("date", str(start_date)).lte("date", str(end_date)).execute()
+            db_slot_ids = [row['slot_id'] for row in res.data]
+            slots_to_delete = [s_id for s_id in db_slot_ids if s_id not in valid_slot_ids]
+            
+            for s_id in slots_to_delete:
+                supabase.table("availability").delete().eq("slot_id", s_id).execute()
+                supabase.table("slots").delete().eq("slot_id", s_id).execute()
+            
+            # セッションキャッシュをクリア
+            for key in ["slot_definition", "availability_df", "prev_slots", "prev_teachers"]:
+                if key in st.session_state:
+                    del st.session_state[key]
+            
+            st.session_state["save_success"] = True
+            st.rerun()
 
     except Exception as e:
-        st.error(f"保存中にエラーが発生しました: {e}")
+        st.error(f"❌ 保存中にエラーが発生しました: {e}")
 
 # --- メイン UI ---
 st.title("📅 塾シフト管理")
@@ -90,11 +111,9 @@ st.subheader("2. コマの設定")
 col_date1, col_date2 = st.columns(2)
 with col_date1:
     start_date = st.date_input("開始日", value=datetime.date.today(), key="start_date")
-    # 🌟 平日のデフォルトを 1 に変更
     req_weekday = st.number_input("平日の必要人数（基本生成用）", min_value=1, value=1)
 with col_date2:
     end_date = st.date_input("終了日", value=datetime.date.today() + datetime.timedelta(days=30), key="end_date")
-    # 🌟 土曜のデフォルトを 2 に変更
     req_sat = st.number_input("土曜の必要人数（基本生成用）", min_value=1, value=2)
 
 if not loaded_slots.empty:
@@ -142,7 +161,7 @@ if st.button("期間内の基本コマを自動生成（※現在の表は上書
             })
     st.session_state.slot_definition = pd.DataFrame(default_slots)
 
-# 🌟 2. 曜日を指定してコマを一括追加する機能（新規追加）
+# 2. 曜日を指定してコマを一括追加する機能
 with st.expander("➕ 曜日を指定してコマを一括追加する（現在の表に追加されます）"):
     dow_map = {"月": "Mon", "火": "Tue", "水": "Wed", "木": "Thu", "金": "Fri", "土": "Sat", "日": "Sun"}
     selected_dows_jp = st.multiselect("追加する曜日を選択（複数選択可）", list(dow_map.keys()), default=["火"])
@@ -174,7 +193,6 @@ with st.expander("➕ 曜日を指定してコマを一括追加する（現在�
             if new_slots:
                 new_df = pd.DataFrame(new_slots)
                 if 'slot_definition' in st.session_state and not st.session_state.slot_definition.empty:
-                    # 既存の表を文字列型に揃えて結合し、同じ日付・コマ名の重複を除外
                     existing_df = st.session_state.slot_definition.copy()
                     existing_df['日付'] = existing_df['日付'].astype(str)
                     combined_df = pd.concat([existing_df, new_df], ignore_index=True)
@@ -183,7 +201,7 @@ with st.expander("➕ 曜日を指定してコマを一括追加する（現在�
                 else:
                     st.session_state.slot_definition = new_df
                 
-                st.success("✅ 指定した曜日のコマを表に追加しました！（※確定するには下の「データベースに保存する」を押してください）")
+                st.success("✅ 指定した曜日のコマを表に追加しました！")
                 st.rerun()
             else:
                 st.info("指定された期間内に該当する曜日がありませんでした。")
@@ -197,6 +215,7 @@ if 'slot_definition' in st.session_state and not st.session_state.slot_definitio
 else:
     st.info("上のボタンを押してコマを生成するか、曜日を指定してコマを追加してください。")
     st.stop()
+
 # --- 3. 出勤可能チェック ---
 st.subheader("3. 出勤可能チェック")
 
@@ -213,6 +232,10 @@ check_df = st.data_editor(st.session_state.availability_df, use_container_width=
 
 if st.button("現在の入力内容をデータベースに保存する"):
     save_to_supabase(teachers, edited_slots, check_df, start_date, end_date)
+
+if st.session_state.get("save_success"):
+    st.success("✅ データをSupabaseに保存しました！")
+    del st.session_state["save_success"]
 
 # --- 4. シフト自動割り振り ---
 st.subheader("4. シフト自動割り振り")
